@@ -35,9 +35,9 @@ const STORES = {
 };
 
 const FEEDS = [
-  { name: "Recent deals", url: "https://www.dealnews.com/?rss=1&sort=time" },
-  { name: "Popular deals", url: "https://www.dealnews.com/?rss=1&sort=hotness" },
-  { name: "Staff picks", url: "https://www.dealnews.com/f1682/Staff-Pick/?rss=1" },
+  { name: "Frontpage", url: "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1" },
+  { name: "Popular", url: "https://slickdeals.net/newsearch.php?mode=popdeals&searcharea=deals&searchin=first&rss=1" },
+  { name: "Trending", url: "https://slickdeals.net/newsearch.php?mode=trending&searcharea=deals&searchin=first&rss=1" },
 ];
 
 const BLOCKED = ["ammo", "ammunition", "beer", "cbd", "cigar", "cigarette", "casino", "gambling", "gun", "knife", "liquor", "nicotine", "pistol", "rifle", "thc", "tobacco", "vape", "vodka", "whiskey", "wine"];
@@ -80,6 +80,73 @@ function extractPrices(text) {
 function extractPercent(text) {
   const m = String(text).match(/([0-9]{1,2})\s?%\s?(off|discount|savings|less)/i);
   return m ? Math.min(Number(m[1]), 95) : null;
+}
+
+// Parse a dollar amount from a captured regex group (handles commas, decimals)
+function parseDollarAmount(str) {
+  if (!str) return null;
+  const n = Number(String(str).replace(/[$,\s]/g, ""));
+  return Number.isFinite(n) && n > 0 && n < 100000 ? n : null;
+}
+
+// Extract sale price + original price from deal text intelligently.
+// Slickdeals titles typically look like one of:
+//   "Amazon has X for $69.99 (was $99.99)"
+//   "$199 Sony X at Best Buy (orig $299)"
+//   "X Headphones $89.99 (50% off MSRP $179.99)"
+//   "X for $50 down from $80"
+// We look for explicit "was/orig/list/MSRP/retail/down from" markers first,
+// then fall back to taking the two most prominent prices and assuming
+// the lower is the sale.
+function extractPriceStructure(text) {
+  const str = String(text || "");
+
+  // First pass: look for an explicit was/orig/MSRP/list/retail/down-from price.
+  // The number tied to that marker is the ORIGINAL price.
+  const origPatterns = [
+    /\b(?:was|orig(?:inally)?|list(?:ed)?|msrp|retail|reg(?:ular(?:ly)?)?|normally|down\s+from|reduced\s+from)\s*[:.]?\s*\$?\s*([0-9]{1,4}(?:,[0-9]{3})*(?:\.[0-9]{2})?)/i,
+    /\$\s*([0-9]{1,4}(?:,[0-9]{3})*(?:\.[0-9]{2})?)\s*\b(?:msrp|list|retail|orig(?:inal)?)\b/i,
+  ];
+
+  let originalPrice = null;
+  for (const pat of origPatterns) {
+    const m = str.match(pat);
+    if (m) {
+      const n = parseDollarAmount(m[1]);
+      if (n) { originalPrice = n; break; }
+    }
+  }
+
+  // Find all dollar amounts in the text
+  const all = [];
+  const re = /\$\s?([0-9]{1,4}(?:,[0-9]{3})*(?:\.[0-9]{2})?)/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    const n = parseDollarAmount(m[1]);
+    if (n !== null) all.push(n);
+  }
+
+  if (all.length === 0) return { salePrice: null, originalPrice: null };
+
+  // If we identified an original price via a marker, the sale price is the
+  // FIRST price in the text that isn't that original (usually appears before).
+  if (originalPrice !== null) {
+    const sale = all.find((p) => p !== originalPrice && p < originalPrice);
+    if (sale) return { salePrice: sale, originalPrice };
+    // Sale appears after original or wasn't isolatable — use lowest price
+    const sorted = [...new Set(all)].sort((a, b) => a - b);
+    return { salePrice: sorted[0], originalPrice };
+  }
+
+  // No marker found. Use heuristic:
+  // - If 2+ distinct prices and the highest > 1.2x the lowest, treat
+  //   lowest as sale, highest as original (typical deal pattern).
+  // - Otherwise just take the first price as the sale, no original.
+  const unique = [...new Set(all)].sort((a, b) => a - b);
+  if (unique.length >= 2 && unique[unique.length - 1] >= unique[0] * 1.2) {
+    return { salePrice: unique[0], originalPrice: unique[unique.length - 1] };
+  }
+  return { salePrice: all[0], originalPrice: null };
 }
 
 function formatMoney(value) {
@@ -249,10 +316,15 @@ function sellerLinkFor(deal) {
     return { url: rawLink, type: "Direct product page" };
   }
 
-  // If the link is a DealNews link, trust it — DealNews curates the deal and the
-  // link redirects to the exact discounted product at the retailer.
+  // Slickdeals deal page links — the deal page has a prominent "Visit Retailer"
+  // button that goes to the actual product. Trust these.
+  if (lowerLink.includes("slickdeals.net/f/") || lowerLink.includes("slickdeals.net/?sdtid")) {
+    return { url: rawLink, type: "Slickdeals" };
+  }
+
+  // DealNews links — same pattern, deal page with retailer button.
   if (lowerLink.includes("dealnews.com") && lowerLink !== "https://www.dealnews.com/") {
-    return { url: rawLink, type: "Deal link" };
+    return { url: rawLink, type: "DealNews" };
   }
 
   // No usable direct link — fall back to a search at the right retailer (or Amazon if unknown).
@@ -341,9 +413,11 @@ function normalizeFeedItem(item, source) {
   const title = stripHtml(item.title || "Untitled deal");
   const description = stripHtml(item.description || item.content || "");
   const text = `${title} ${description}`;
-  const values = extractPrices(text).sort((a, b) => a - b);
-  const price = values[0] ?? null;
-  const oldPrice = values.length > 1 ? values[values.length - 1] : null;
+  const { salePrice, originalPrice } = extractPriceStructure(text);
+  const price = salePrice;
+  const oldPrice = originalPrice;
+  // Compute the discount percent. Prefer a calculated value from the two prices.
+  // Fall back to an explicit "X% off" mentioned in the text.
   const discount = price && oldPrice && oldPrice > price
     ? Math.round(((oldPrice - price) / oldPrice) * 100)
     : extractPercent(text) || 0;
@@ -540,13 +614,20 @@ function runSelfTests() {
     detectRetailer("Best Buy laptop") === "Best Buy",
     detectRetailer("GameStop controller") === "GameStop",
     detectCategory("PS5 wireless controller") === "Gaming",
-    extractPrices("Was $100 now $50").length === 2,
     extractPercent("60% off") === 60,
-    sellerLinkFor({ retailer: "Amazon", title: "Echo Dot sale", link: "https://dealnews.com/products/echo-dot" }).type === "Deal link",
+    sellerLinkFor({ retailer: "Amazon", title: "Echo Dot sale", link: "https://slickdeals.net/f/12345-echo" }).type === "Slickdeals",
+    sellerLinkFor({ retailer: "Amazon", title: "Echo Dot sale", link: "https://dealnews.com/products/echo-dot" }).type === "DealNews",
     sellerLinkFor({ retailer: "Best Buy", title: "Laptop", link: "https://www.bestbuy.com/site/x" }).type === "Direct product page",
     sellerLinkFor({ retailer: "Amazon", title: "Headphones", link: "https://www.amazon.com/dp/B123" }).type === "Direct product page",
     sellerLinkFor({ retailer: "Target", title: "Air Fryer" }).type === "Seller search",
     isSafe({ title: "wine opener", description: "", category: "Home" }) === false,
+    // Price extraction tests
+    extractPriceStructure("Amazon has X for $69.99 (was $99.99)").salePrice === 69.99,
+    extractPriceStructure("Amazon has X for $69.99 (was $99.99)").originalPrice === 99.99,
+    extractPriceStructure("X for $50 down from $80").salePrice === 50,
+    extractPriceStructure("X for $50 down from $80").originalPrice === 80,
+    extractPriceStructure("Just $29 Free Shipping").salePrice === 29,
+    extractPriceStructure("Just $29 Free Shipping").originalPrice === null,
   ];
   if (tests.some((x) => !x)) console.warn("DealRadar self-tests failed", tests);
 }
@@ -640,14 +721,14 @@ function DealCard({ deal, saved, tracked, onSave, onTrack, onDetails, t }) {
         </h3>
 
         <div className="mt-auto space-y-0.5">
-          <div className="flex items-baseline gap-2">
-            <span className={`text-xl font-bold tracking-tight ${t.strong}`}>{formatMoney(deal.price)}</span>
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className={`text-2xl font-black tracking-tight ${t.strong}`}>{formatMoney(deal.price)}</span>
             {Number.isFinite(deal.oldPrice) && (
-              <span className={`text-sm line-through ${t.muted}`}>{formatMoney(deal.oldPrice)}</span>
+              <span className={`text-sm font-medium line-through ${t.muted}`}>{formatMoney(deal.oldPrice)}</span>
             )}
           </div>
           {savings !== null && savings > 0 && (
-            <p className={`text-xs font-semibold ${t.savePrice}`}>Save {formatMoney(savings)}</p>
+            <p className={`text-xs font-bold ${t.savePrice}`}>Save {formatMoney(savings)} ({deal.discount}% off)</p>
           )}
         </div>
       </button>
@@ -851,20 +932,17 @@ function DealModal({ deal, onClose, saved, tracked, onSave, onTrack, t }) {
                 <p className={`mt-3 text-sm leading-relaxed ${t.subtle}`}>{deal.description}</p>
 
                 <div className={`mt-5 rounded-xl border p-4 ${t.divider} ${t.chromeMuted}`}>
-                  <div className="flex items-baseline gap-3">
-                    <span className={`text-3xl font-bold tracking-tight ${t.strong}`}>{formatMoney(deal.price)}</span>
+                  <div className="flex flex-wrap items-baseline gap-x-3">
+                    <span className={`text-4xl font-black tracking-tight ${t.strong}`}>{formatMoney(deal.price)}</span>
                     {Number.isFinite(deal.oldPrice) && (
-                      <span className={`text-base line-through ${t.muted}`}>{formatMoney(deal.oldPrice)}</span>
+                      <span className={`text-lg font-medium line-through ${t.muted}`}>{formatMoney(deal.oldPrice)}</span>
                     )}
                   </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-                    {deal.discount > 0 && (
-                      <span className={`rounded px-1.5 py-0.5 font-bold ${t.discount}`}>-{deal.discount}%</span>
-                    )}
-                    {savings !== null && savings > 0 && (
-                      <span className={`font-semibold ${t.savePrice}`}>Save {formatMoney(savings)}</span>
-                    )}
-                  </div>
+                  {(savings !== null && savings > 0) && (
+                    <p className={`mt-2 text-sm font-bold ${t.savePrice}`}>
+                      You save {formatMoney(savings)} ({deal.discount}% off)
+                    </p>
+                  )}
                 </div>
 
                 <div className={`mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs ${t.muted}`}>
@@ -1486,8 +1564,8 @@ function PennyTab({
 
 const DEFAULT_SETTINGS = {
   theme: "light",
-  refreshInterval: 5 * 60_000,
-  defaultSort: "discount",
+  refreshInterval: 60_000,
+  defaultSort: "newest",
   defaultCategory: "All",
   defaultRetailers: [...RETAILERS],
   notifyToast: true,
@@ -1724,6 +1802,31 @@ export default function DealRadarApp() {
               t={t}
             />
 
+            {/* Prominent scan/refresh row */}
+            <div className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 sm:px-5 ${t.card}`}>
+              <div className="flex items-center gap-3">
+                <div className={`grid h-10 w-10 place-items-center rounded-xl ${t.accentBg}`}>
+                  <Icon name="radar" className={`h-5 w-5 ${t.accent}`} />
+                </div>
+                <div>
+                  <p className={`text-sm font-bold ${t.strong}`}>
+                    {loading ? "Scanning for deals…" : `${deals.length} deals loaded`}
+                  </p>
+                  <p className={`text-xs ${t.muted}`}>
+                    {updated ? `Last scan: ${updated}` : "Tap scan to fetch the latest"}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => refresh(true)}
+                disabled={loading}
+                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold transition active:scale-95 disabled:opacity-60 ${t.primary}`}
+              >
+                <Icon name="refresh" className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+                {loading ? "Scanning…" : "Scan for deals"}
+              </button>
+            </div>
+
             {filtered.length === 0 ? (
               deals.length === 0 ? (
                 // No deals at all — feed couldn't connect or is still loading
@@ -1734,7 +1837,7 @@ export default function DealRadarApp() {
                   </p>
                   <p className={`mt-1 max-w-md text-sm ${t.muted}`}>
                     {loading
-                      ? "Pulling the latest deals from DealNews."
+                      ? "Pulling the latest deals from Slickdeals."
                       : "The live RSS feed isn't reachable from this environment. In a deployed app it'll connect normally — try refreshing or check your network."}
                   </p>
                   {!loading && (
